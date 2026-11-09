@@ -3513,7 +3513,7 @@ function openEngines() {
         : '') +
       (E.needsKey && SiteKeys.from(k)
         ? '<div class="field" style="margin-bottom:8px"><label>API key</label>' +
-          '<div class="note" style="margin:0">From your teachingtools.dev account. It is not shown here; change it on teachingtools.dev.</div>' +
+          '<div class="note" style="margin:0">Through your teachingtools.dev account: requests go through the school\u2019s AI relay, and no key reaches this page.</div>' +
           verdictLine(k) + '</div>'
         : '') +
       (E.needsKey && !SiteKeys.from(k)
@@ -4552,62 +4552,60 @@ function dressIcons() {
 }
 
 /* ==========================================================================
-   TEACHINGTOOLS.DEV — the account's keys, used without being shown.
+   TEACHINGTOOLS.DEV — AI through the school account, with no key on this page.
 
-   Opened from the teachingtools.dev desktop, or in a browser signed in
-   there, the chamber takes the account's OpenAI, Anthropic and Google keys
-   (eduai-connect.js finds them; its dot at the top right says whether it
-   did). They go into State.keys like a typed key, so every engine works
-   unchanged, but Engines never puts them in a box that can be revealed: it
-   says where they came from instead. Signing out of teachingtools.dev takes
-   them away again. Opened from disk the script is not there, and none of
-   this happens.
+   Opened from the teachingtools.dev desktop, or in a browser signed in there,
+   eduai-connect.js gives the chamber stand-in "keys" for the providers the
+   school has set up (OpenAI, Anthropic, Google), plus a short-lived pass. The
+   stand-ins go into State.keys like a typed key, so every engine works
+   unchanged; when an engine calls the provider with a stand-in, the connector
+   sends the request through the school's AI relay with the pass, and the relay
+   adds the real key on the server. Engines says where these come from instead
+   of showing a box. Signing out of teachingtools.dev removes them. A key
+   someone types in still goes straight to the provider. Opened from disk the
+   script is not there, and none of this happens.
    ========================================================================== */
 const SITE_KEY_NAMES = { openai: 'OPENAI_API_KEY', anthropic: 'CLAUDE_API_KEY', google: 'GEMINI_API_KEY' };
 const SiteKeys = {
-  /* Last six characters of each key the account supplied, kept across reloads
-     so a site key stays recognised (and hidden) before the account answers. */
-  tails: (() => { const t = LS.get('council.siteKeys', {}); return (t && typeof t === 'object') ? t : {}; })(),
   state: null,
   drawEngines: null,
 
-  from(engine) {
-    const t = this.tails[engine];
-    return !!t && hasKey(engine) && keyTail(State.keys[engine]) === t;
-  },
+  isStandIn(v) { return typeof v === 'string' && v.indexOf('teachingtools-session') !== -1; },
+  from(engine) { return this.isStandIn(State.keys[engine]); },
 
-  start() {
+  /* Load the connector. In the relay window it only needs to route requests. */
+  start(relayOnly) {
+    LS.del('council.siteKeys');
     const s = document.createElement('script');
     s.src = 'eduai-connect.js';
-    s.onload = () => {
-      const E = window.EduAI;
-      if (!E || typeof E.subscribe !== 'function') return;
-      E.subscribe(st => this.take(st));
-      this.take(E.getState());
-    };
+    if (!relayOnly) {
+      s.onload = () => {
+        const E = window.EduAI;
+        if (!E || typeof E.subscribe !== 'function') return;
+        E.subscribe(st => this.take(st));
+        this.take(E.getState());
+      };
+    }
     document.head.appendChild(s);
   },
 
   take(st) {
     this.state = st;
-    if (!st) return;
+    if (!st || st.status === 'loading') { this.redraw(); return; }
     if (st.status === 'signed-out') { this.drop(); return; }
     const keys = st.keys || {};
     const took = [];
     Object.keys(SITE_KEY_NAMES).forEach(k => {
-      const v = String(keys[SITE_KEY_NAMES[k]] || '').trim();
-      if (!v) return;
-      this.tails[k] = keyTail(v);
-      if ((State.keys[k] || '').trim() === v) return;
+      const v = String(keys[SITE_KEY_NAMES[k]] || '');
+      if (!v || State.keys[k] === v) return;
+      if (hasKey(k) && !this.from(k)) return; // someone's own key: leave it alone
       State.keys[k] = v;
       delete State.keyStatus[k]; delete State.modelCache[k];
       took.push(k);
     });
-    LS.set('council.siteKeys', this.tails);
     if (!took.length) { this.redraw(); return; }
     saveKeys(); saveKeyStatus(); saveCache(); markEnginesReady();
-    toast('Using your teachingtools.dev ' + took.map(k => ENGINES[k].label).join(' and ') +
-      ' key' + (took.length === 1 ? '' : 's') + '.', 'good');
+    toast('Using ' + took.map(k => ENGINES[k].label).join(' and ') + ' through your teachingtools.dev account.', 'good');
     this.redraw();
     verifyKeys({ engines: took }).then(() => {
       took.forEach(k => { if (hasKey(k)) fetchModels(k, true).catch(() => {}); });
@@ -4616,13 +4614,11 @@ const SiteKeys = {
   },
 
   drop() {
-    const gone = Object.keys(this.tails).filter(k => this.from(k));
+    const gone = Object.keys(SITE_KEY_NAMES).filter(k => this.from(k));
     gone.forEach(k => {
       delete State.keys[k]; delete State.keyStatus[k]; delete State.modelCache[k];
       Vault.forget(k, true);
     });
-    this.tails = {};
-    LS.set('council.siteKeys', this.tails);
     if (gone.length) {
       LS.set('council.keys', State.keys); saveKeyStatus(); saveCache();
       markEnginesReady(); renderBench();
@@ -4638,19 +4634,19 @@ const SiteKeys = {
     if (!st) return '';
     const using = VAULT_ENGINES.filter(k => this.from(k)).map(k => ENGINES[k].label);
     let line;
-    if (st.user && (st.status === 'ready' || st.status === 'loading')) {
+    if (st.status === 'ready' && st.user) {
       line = 'Signed in as ' + st.user.username + '. ' + (using.length
-        ? 'Using the account’s ' + using.join(', ') + ' key' + (using.length === 1 ? '' : 's') +
-          '. Keys from the account are never shown here; change them on teachingtools.dev.'
-        : 'The account has no OpenAI, Anthropic or Google key yet. Add them on teachingtools.dev, or type one below.');
+        ? using.join(', ') + ' run through the school’s AI relay: no key ever reaches this page.'
+        : 'The school has no OpenAI, Anthropic or Google AI set up yet. Type your own key below, or use Ollama or WebLLM.');
     } else if (st.status === 'loading') {
-      line = 'Looking for your teachingtools.dev keys…';
+      line = 'Looking for your teachingtools.dev sign-in…';
     } else {
-      line = 'Not signed in. Open AI Council from the teachingtools.dev desktop to use your account’s keys, or type keys below.';
+      line = 'Not signed in. Sign in at teachingtools.dev (or open AI Council from its desktop) to use the school’s AI, or type your own key below.';
     }
     return '<div class="vaultbar">' +
       '<span class="eyebrow" style="letter-spacing:.18em">teachingtools.dev</span>' +
       '<span class="grow">' + esc(line) + '</span>' +
+      (st.status === 'signed-out' ? '<button class="btn sm" type="button" onclick="window.EduAI&&window.EduAI.openSignIn()">Sign in</button>' : '') +
     '</div>';
   }
 };
@@ -4658,9 +4654,9 @@ const SiteKeys = {
 function boot() {
   /* Opened at #ai-relay this file is not the chamber at all, it is the errand
      boy for a chamber running in a frame somewhere else. Nothing below applies. */
-  if (Relay.wanted()) { Relay.start(); return; }
+  if (Relay.wanted()) { SiteKeys.start(true); Relay.start(); return; }
 
-  /* Keys from the teachingtools.dev account, when there is one. */
+  /* AI through the teachingtools.dev account, when there is one. */
   SiteKeys.start();
 
   /* Ask the embedding page, once and quietly, whether it carries the bridge.
