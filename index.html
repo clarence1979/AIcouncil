@@ -2428,9 +2428,10 @@ const OpenAIEngine = {
     let body = {
       model, messages: collapseRoles(messages),
       temperature: opts.temperature,
-      max_completion_tokens: opts.maxTokens
+      max_completion_tokens: opts.maxTokens,
+      reasoning_effort: 'medium'
     };
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       const res = await Net.fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + this.key() },
@@ -2447,12 +2448,15 @@ const OpenAIEngine = {
       if (/max_tokens/i.test(err) && 'max_tokens' in body) {
         body = Object.assign({}, body); body.max_completion_tokens = body.max_tokens; delete body.max_tokens; continue;
       }
+      if (/reasoning_effort/i.test(err) && 'reasoning_effort' in body) {   // model has no effort setting
+        body = Object.assign({}, body); delete body.reasoning_effort; continue;
+      }
       if (/temperature/i.test(err) && 'temperature' in body) {
         body = Object.assign({}, body); delete body.temperature; continue;
       }
       throw new Error(err);
     }
-    throw new Error('OpenAI rejected the request four times running.');
+    throw new Error('OpenAI rejected the request five times running.');
   },
   async speak(text, voice, model, speed) {
     const res = await Net.fetch('https://api.openai.com/v1/audio/speech', {
@@ -2498,9 +2502,10 @@ const AnthropicEngine = {
     const { sys, rest } = splitSystem(messages);
     // Claude 5 and later refuse a temperature value outright, so leave it out for them
     // and, for anything else, drop it and retry if the API says it is deprecated.
-    let body = { model, system: sys || undefined, messages: rest, max_tokens: opts.maxTokens };
+    // Medium effort: Sonnet 5.5 defaults to high, which is slower and dearer than a council seat needs.
+    let body = { model, system: sys || undefined, messages: rest, max_tokens: opts.maxTokens, output_config: { effort: 'medium' } };
     if (!fixedTemperature(model)) body.temperature = clamp(opts.temperature, 0, 1);
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const res = await Net.fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST', headers: this.headers(), body: JSON.stringify(body)
       });
@@ -2512,9 +2517,12 @@ const AnthropicEngine = {
       if (/temperature|top_p|top_k/i.test(err) && ('temperature' in body)) {
         body = Object.assign({}, body); delete body.temperature; continue;
       }
+      if (/effort|output_config/i.test(err) && body.output_config) {   // model has no effort setting
+        body = Object.assign({}, body); delete body.output_config; continue;
+      }
       throw new Error(err);
     }
-    throw new Error('Anthropic rejected the request twice running.');
+    throw new Error('Anthropic rejected the request three times running.');
   }
 };
 
