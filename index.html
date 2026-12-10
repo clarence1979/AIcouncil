@@ -1791,24 +1791,22 @@ const ENGINES = {
 };
 const ENGINE_ORDER = ['ollama', 'webllm', 'openai', 'anthropic', 'google'];
 
-/* Curated fallbacks, current as of July 2026. The live list is fetched from
+/* Curated fallbacks, current as of December 2026. The live list is fetched from
    each provider the moment a key is saved, so these are only a safety net for
    when you are offline or the models endpoint is blocked. */
 const FALLBACK_MODELS = {
   openai: [
+    { id: 'gpt-5.6-terra', note: 'everyday' },
     { id: 'gpt-5.6-sol', note: 'flagship' },
-    { id: 'gpt-5.6-terra', note: 'balanced' },
     { id: 'gpt-5.6-luna', note: 'fast + cheap' },
     { id: 'gpt-5.5' },
-    { id: 'gpt-5.4' },
-    { id: 'gpt-5.4-mini' },
-    { id: 'gpt-5.4-nano' }
+    { id: 'gpt-5.4-mini' }
   ],
   anthropic: [
-    { id: 'claude-fable-5', note: 'highest capability' },
-    { id: 'claude-opus-4-8', note: 'flagship' },
-    { id: 'claude-sonnet-5', note: 'balanced' },
-    { id: 'claude-haiku-4-5-20251001', note: 'fast + cheap' }
+    { id: 'claude-sonnet-5-5', note: 'everyday' },
+    { id: 'claude-opus-5-5', note: 'flagship' },
+    { id: 'claude-fable-5-2', note: 'highest capability' },
+    { id: 'claude-haiku-5-5', note: 'fast + cheap' }
   ],
   google: [
     { id: 'gemini-3.5-flash', note: 'newest flash' },
@@ -1817,16 +1815,31 @@ const FALLBACK_MODELS = {
   ]
 };
 
+/* The one model each hosted engine uses for everyday questions: mid-priced,
+   normal effort, text in and text out. Speech is a separate model (see the
+   voice settings under Standing orders), so a chat model never needs audio. */
+const EVERYDAY_MODEL = { openai: 'gpt-5.6-terra', anthropic: 'claude-sonnet-5-5', google: 'gemini-3.5-flash' };
+
+/* Models that are not chat models: audio, realtime, speech, image, embeddings.
+   Sending them a chat request fails ("requires audio input or output"). */
+const NON_CHAT = /audio|realtime|transcribe|tts|whisper|image|dall-e|sora|embed|moderation|search|codex|computer-use|live|native-audio|veo|aqa|learnlm/i;
+function isChatModel(engine, id) {
+  return engine === 'ollama' || engine === 'webllm' || !NON_CHAT.test(id);
+}
+/* Claude 5 and later models, and Fable/Mythos, refuse a temperature value. */
+function fixedTemperature(model) {
+  return /fable|mythos|-(?:[5-9])(?:-|$)/i.test(model || '') && /^claude/i.test(model || '');
+}
+
 /* Rough recency ranking so the newest models float to the top of a live list. */
 function modelRank(engine, id) {
-  const s = id.toLowerCase();
+  const s = id.toLowerCase().replace(/-?\d{4}-?\d{2}-?\d{2}|-\d{8}/g, '');   // drop date stamps like 2025-08-28
   let r = 0;
-  const m = s.match(/(\d+(?:\.\d+)?)/);
-  if (m) r += parseFloat(m[1]) * 100;
+  const m = s.match(/(\d+(?:[.-]\d+)?)/);
+  if (m) r += parseFloat(m[1].replace('-', '.')) * 100;
   if (engine === 'openai') {
     if (/sol/.test(s)) r += 60; else if (/terra/.test(s)) r += 40; else if (/luna/.test(s)) r += 20;
     if (/mini|nano/.test(s)) r -= 30;
-    if (/audio|realtime|transcribe|tts|image|embed|moderation|search|codex/.test(s)) r -= 10000;
   }
   if (engine === 'anthropic') {
     if (/fable|mythos/.test(s)) r += 900;
@@ -1835,7 +1848,6 @@ function modelRank(engine, id) {
   if (engine === 'google') {
     if (/pro/.test(s)) r += 60; else if (/flash/.test(s)) r += 40;
     if (/lite/.test(s)) r -= 15;
-    if (/image|embed|veo|tts|native-audio|live|aqa|learnlm/.test(s)) r -= 10000;
   }
   return r;
 }
@@ -2443,16 +2455,25 @@ const AnthropicEngine = {
   },
   async chat(messages, model, opts) {
     const { sys, rest } = splitSystem(messages);
-    const res = await Net.fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST', headers: this.headers(),
-      body: JSON.stringify({
-        model, system: sys || undefined, messages: rest,
-        max_tokens: opts.maxTokens, temperature: clamp(opts.temperature, 0, 1)
-      })
-    });
-    if (!res.ok) throw new Error(await readErr(res));
-    const data = await res.json();
-    return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+    // Claude 5 and later refuse a temperature value outright, so leave it out for them
+    // and, for anything else, drop it and retry if the API says it is deprecated.
+    let body = { model, system: sys || undefined, messages: rest, max_tokens: opts.maxTokens };
+    if (!fixedTemperature(model)) body.temperature = clamp(opts.temperature, 0, 1);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await Net.fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST', headers: this.headers(), body: JSON.stringify(body)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+      }
+      const err = await readErr(res);
+      if (/temperature|top_p|top_k/i.test(err) && ('temperature' in body)) {
+        body = Object.assign({}, body); delete body.temperature; continue;
+      }
+      throw new Error(err);
+    }
+    throw new Error('Anthropic rejected the request twice running.');
   }
 };
 
@@ -2509,8 +2530,10 @@ async function fetchModels(engine, force) {
     if (engine !== 'ollama' && engine !== 'webllm') {
       const known = new Set(list.map(m => m.id));
       (FALLBACK_MODELS[engine] || []).forEach(f => { if (!known.has(f.id)) list.push(f); });
-      list = list.filter(m => modelRank(engine, m.id) > -1000);
+      list = list.filter(m => isChatModel(engine, m.id));
       list.sort((a, b) => modelRank(engine, b.id) - modelRank(engine, a.id));
+      const eve = EVERYDAY_MODEL[engine], at = list.findIndex(m => m.id === eve);
+      if (at > 0) list.unshift(list.splice(at, 1)[0]);   // the everyday model leads
       const notes = {}; (FALLBACK_MODELS[engine] || []).forEach(f => { if (f.note) notes[f.id] = f.note; });
       list.forEach(m => { if (notes[m.id]) m.note = notes[m.id]; });
     }
@@ -2526,11 +2549,15 @@ async function fetchModels(engine, force) {
 }
 function cachedModels(engine) {
   const c = State.modelCache[engine];
-  if (c && c.list && c.list.length) return c.list;
+  if (c && c.list && c.list.length) {
+    const l = c.list.filter(m => isChatModel(engine, m.id));
+    if (l.length) return l;
+  }
   return FALLBACK_MODELS[engine] || [];
 }
 function defaultModelFor(engine) {
-  const l = cachedModels(engine);
+  const l = cachedModels(engine), eve = EVERYDAY_MODEL[engine];
+  if (eve && (!l.length || l.some(m => m.id === eve))) return eve;
   return l.length ? l[0].id : '';
 }
 
@@ -4530,9 +4557,14 @@ function migrate() {
     if (typeof m.temperature !== 'number') m.temperature = 0.8;
     if (!m.voice) m.voice = { openai: OPENAI_VOICES[i % OPENAI_VOICES.length], rate: 1, pitch: 1, browserURI: '' };
     if (m.active === undefined) m.active = true;
-    if (!m.model) m.model = defaultModelFor(m.engine);
+    if (!m.model || !isChatModel(m.engine, m.model)) m.model = defaultModelFor(m.engine);
     return m;
   }).slice(0, 5);
+  /* One-time (Dec 2026): seats on OpenAI or Anthropic move to the everyday model. */
+  if (!LS.get('council.everydayV1', false)) {
+    State.members.forEach(m => { if (EVERYDAY_MODEL[m.engine] && m.engine !== 'google') m.model = EVERYDAY_MODEL[m.engine]; });
+    LS.set('council.everydayV1', true);
+  }
   saveMembers();
 }
 
