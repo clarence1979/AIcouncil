@@ -1817,8 +1817,49 @@ const FALLBACK_MODELS = {
 
 /* The one model each hosted engine uses for everyday questions: mid-priced,
    normal effort, text in and text out. Speech is a separate model (see the
-   voice settings under Standing orders), so a chat model never needs audio. */
-const EVERYDAY_MODEL = { openai: 'gpt-5.6-terra', anthropic: 'claude-sonnet-5-5', google: 'gemini-3.5-flash' };
+   voice settings under Standing orders), so a chat model never needs audio.
+   These are only the starting values. Every page load fetches each provider's
+   live list and chooseEveryday() re-picks from it, so a newer release wins by
+   itself. The last pick is remembered for when the provider cannot be reached. */
+const EVERYDAY_MODEL = Object.assign(
+  { openai: 'gpt-5.6-terra', anthropic: 'claude-sonnet-5-5', google: 'gemini-3.5-flash' },
+  LS.get('council.everyday', {}) || {}
+);
+/* Which family is the balanced middle tier, per provider, and what to skip. */
+const EVERYDAY_RULE = {
+  openai:    { tier: /terra/,  base: /^gpt-\d+(?:\.\d+)?$/, skip: /fast|pro\b|preview|cyber|latest|daybreak|\d{4}-\d{2}-\d{2}/i },
+  anthropic: { tier: /sonnet/,                               skip: /preview|latest|\d{8}/i },
+  google:    { tier: /flash/,                                skip: /lite|preview|exp|latest|\d{3}$/i }
+};
+function modelVersion(id) {
+  const m = id.toLowerCase().replace(/-?\d{4}-?\d{2}-?\d{2}|-\d{8}/g, '').match(/(\d+)(?:[.-](\d+))?/);
+  return m ? parseFloat(m[1] + '.' + (m[2] || '0')) : 0;
+}
+/* Newest generation of the middle tier among the chat models the provider lists. */
+function pickEveryday(engine, list) {
+  const R = EVERYDAY_RULE[engine];
+  if (!R) return '';
+  const ids = list.map(m => m.id).filter(id => isChatModel(engine, id) && !R.skip.test(id));
+  const newest = a => a.sort((x, y) => modelVersion(y) - modelVersion(x) || x.length - y.length)[0];
+  return newest(ids.filter(id => R.tier.test(id)))
+      || (R.base && newest(ids.filter(id => R.base.test(id))))
+      || newest(ids.filter(id => /mini/.test(id)))
+      || '';
+}
+/* Adopt the live pick, and move any seat still on the old everyday model (or on
+   a model the provider no longer lists) over to it. */
+function chooseEveryday(engine, list) {
+  const id = pickEveryday(engine, list);
+  if (!id) return;
+  const prev = EVERYDAY_MODEL[engine], have = new Set(list.map(m => m.id));
+  EVERYDAY_MODEL[engine] = id;
+  LS.set('council.everyday', EVERYDAY_MODEL);
+  let moved = false;
+  (State.members || []).forEach(m => {
+    if (m.engine === engine && m.model !== id && (m.model === prev || !have.has(m.model) || !isChatModel(engine, m.model))) { m.model = id; moved = true; }
+  });
+  if (moved) { saveMembers(); try { renderBench(); } catch (e) {} }
+}
 
 /* Models that are not chat models: audio, realtime, speech, image, embeddings.
    Sending them a chat request fails ("requires audio input or output"). */
@@ -2532,10 +2573,12 @@ async function fetchModels(engine, force) {
       (FALLBACK_MODELS[engine] || []).forEach(f => { if (!known.has(f.id)) list.push(f); });
       list = list.filter(m => isChatModel(engine, m.id));
       list.sort((a, b) => modelRank(engine, b.id) - modelRank(engine, a.id));
+      chooseEveryday(engine, list);
       const eve = EVERYDAY_MODEL[engine], at = list.findIndex(m => m.id === eve);
       if (at > 0) list.unshift(list.splice(at, 1)[0]);   // the everyday model leads
       const notes = {}; (FALLBACK_MODELS[engine] || []).forEach(f => { if (f.note) notes[f.id] = f.note; });
       list.forEach(m => { if (notes[m.id]) m.note = notes[m.id]; });
+      list.forEach(m => { if (m.id === eve) m.note = 'everyday'; });
     }
     State.modelCache[engine] = { at: Date.now(), list, live: true };
     saveCache();
@@ -4560,9 +4603,10 @@ function migrate() {
     if (!m.model || !isChatModel(m.engine, m.model)) m.model = defaultModelFor(m.engine);
     return m;
   }).slice(0, 5);
-  /* One-time (Dec 2026): seats on OpenAI or Anthropic move to the everyday model. */
+  /* One-time (Dec 2026): seats on OpenAI or Anthropic move to that engine's everyday model;
+     after this, chooseEveryday() keeps seats that are on it current as new models appear. */
   if (!LS.get('council.everydayV1', false)) {
-    State.members.forEach(m => { if (EVERYDAY_MODEL[m.engine] && m.engine !== 'google') m.model = EVERYDAY_MODEL[m.engine]; });
+    State.members.forEach(m => { if (m.engine === 'openai' || m.engine === 'anthropic') m.model = EVERYDAY_MODEL[m.engine]; });
     LS.set('council.everydayV1', true);
   }
   saveMembers();
@@ -4728,7 +4772,7 @@ function boot() {
   startupKeyCheck()
     .catch(e => console.warn('key check', e))
     .then(() => {
-      Object.keys(ENGINES).forEach(k => { if (ENGINES[k].needsKey && hasKey(k)) fetchModels(k, false).catch(() => {}); });
+      Object.keys(ENGINES).forEach(k => { if (ENGINES[k].needsKey && hasKey(k)) fetchModels(k, true).catch(() => {}); });
       markEnginesReady();
       renderBench();
     });
